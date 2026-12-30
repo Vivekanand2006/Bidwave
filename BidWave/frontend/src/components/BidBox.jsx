@@ -1,12 +1,12 @@
 import { useState, useEffect } from "react";
 import { useSocket } from "../context/SocketContext";
 import { useAuth }   from "../context/AuthContext";
-import { placeBid, setAutoBid } from "../api";
+import { placeBid, setAutoBid, buyNow } from "../api";
 import toast from "react-hot-toast";
 
 const fmt = (n) => "₹" + Number(n).toLocaleString("en-IN");
 
-export default function BidBox({ auction, onBidPlaced }) {
+export default function BidBox({ auction, onBidPlaced, offsetMs = 0 }) {
   const { socket }   = useSocket();
   const { user }     = useAuth();
 
@@ -19,7 +19,26 @@ export default function BidBox({ auction, onBidPlaced }) {
   const [lastBid,      setLastBid]      = useState(null);
   const [auctionEnded, setAuctionEnded] = useState(auction.status !== "active");
 
+  // The page reloads the auction after you bid or when the connection comes back: take its price too
+  useEffect(() => { setCurrentPrice(parseFloat(auction.current_price)); setTotalBids(auction.total_bids || 0); },
+    [auction.current_price, auction.total_bids]);
+
   const minBid = currentPrice + parseFloat(auction.bid_increment || 1);
+  const buyNowPrice = auction.buy_now_price ? parseFloat(auction.buy_now_price) : null;
+  const canBuyNow   = buyNowPrice !== null && currentPrice < buyNowPrice;
+  // Normal bids must stay below the Buy Now price
+  const canBid      = buyNowPrice === null || minBid < buyNowPrice;
+  const [buying, setBuying] = useState(false);
+
+  // The moment the end time passes (by the SERVER's clock) bidding closes here too,
+  // instead of waiting for the once-a-minute closing job.
+  useEffect(() => {
+    const msLeft = new Date(auction.end_time) - (Date.now() + offsetMs);
+    if (msLeft <= 0) { setAuctionEnded(true); return; }
+    if (msLeft > 2147483647) return;
+    const t = setTimeout(() => setAuctionEnded(true), msLeft);
+    return () => clearTimeout(t);
+  }, [auction.end_time, offsetMs]);
 
   // ── Listen for real-time bid updates ──────────────────
   useEffect(() => {
@@ -44,19 +63,36 @@ export default function BidBox({ auction, onBidPlaced }) {
       setAuctionEnded(true);
       if (user && data.winnerId === user.id) {
         toast.success("🎉 You won this auction!");
-      } else {
+      } else if (data.winnerId) {
         toast(`Auction ended. Winner: ${data.winnerName}`, { icon: "🔨" });
+      } else {
+        toast("Auction ended without a winner.", { icon: "🔨" });
       }
     };
 
-    socket.emit("join_auction", auction.id);
-    socket.on("new_bid",       handleNewBid);
+    // After a reconnect the server sends the current state: catch up on anything missed
+    const handleState = (state) => {
+      if (state.id !== auction.id) return;
+      setCurrentPrice(parseFloat(state.current_price));
+      setTotalBids(state.total_bids);
+      if (state.status !== "active") setAuctionEnded(true);
+    };
+
+    // Rooms are lost whenever the connection drops, so join again on every (re)connect
+    const join = () => socket.emit("join_auction", auction.id);
+    if (socket.connected) join();
+    socket.on("connect",        join);
+    socket.on("new_bid",        handleNewBid);
     socket.on("auction_closed", handleClosed);
+    socket.on("auction_state",  handleState);
 
     return () => {
       socket.emit("leave_auction", auction.id);
-      socket.off("new_bid");
-      socket.off("auction_closed");
+      // remove only OUR handlers (other components listen to the same events)
+      socket.off("connect",        join);
+      socket.off("new_bid",        handleNewBid);
+      socket.off("auction_closed", handleClosed);
+      socket.off("auction_state",  handleState);
     };
   }, [socket, auction.id, user]);
 
@@ -69,8 +105,12 @@ export default function BidBox({ auction, onBidPlaced }) {
     }
     setLoading(true);
     try {
-      await placeBid({ auctionId: auction.id, amount });
-      toast.success(`Bid of ${fmt(amount)} placed!`);
+      const res = await placeBid({ auctionId: auction.id, amount });
+      if (res.data.leading === false) {
+        toast(`Bid of ${fmt(amount)} placed, but an automatic bid is higher (${fmt(res.data.currentPrice)}).`, { icon: "⚡", duration: 5000 });
+      } else {
+        toast.success(`Bid of ${fmt(amount)} placed!`);
+      }
       setBidAmount("");
       onBidPlaced?.();
     } catch (err) {
@@ -80,17 +120,34 @@ export default function BidBox({ auction, onBidPlaced }) {
     }
   };
 
+  // ── Buy Now ────────────────────────────────────────────
+  const handleBuyNow = async () => {
+    if (!window.confirm(`Buy this item now for ${fmt(buyNowPrice)}? The auction ends immediately and you win.`)) return;
+    setBuying(true);
+    try {
+      await buyNow({ auctionId: auction.id });
+      toast.success("🎉 It's yours! Complete the payment from Won Auctions.");
+      onBidPlaced?.();
+    } catch (err) {
+      toast.error(err.response?.data?.error || "Buy Now failed.");
+      onBidPlaced?.();
+    } finally {
+      setBuying(false);
+    }
+  };
+
   // ── Set auto-bid ───────────────────────────────────────
   const handleAutoBid = async () => {
     const max = parseFloat(autoBidMax);
-    if (isNaN(max) || max <= currentPrice) {
-      toast.error("Auto-bid max must be greater than current price.");
+    if (isNaN(max) || max < minBid) {
+      toast.error(`Auto-bid max must be at least ${fmt(minBid)}.`);
       return;
     }
     setLoading(true);
     try {
-      await setAutoBid({ auctionId: auction.id, maxAmount: max });
-      toast.success(`Auto-bid set up to ${fmt(max)}!`);
+      const res = await setAutoBid({ auctionId: auction.id, maxAmount: max });
+      toast.success(res.data.leading ? `Auto-bid set up to ${fmt(max)} — you are leading!` : `Auto-bid set up to ${fmt(max)}!`);
+      onBidPlaced?.();
       setAutoBidMax("");
       setShowAutoBid(false);
     } catch (err) {
@@ -150,7 +207,20 @@ export default function BidBox({ auction, onBidPlaced }) {
         </div>
       )}
 
+      {canBuyNow && (
+        <button onClick={handleBuyNow} disabled={buying || loading}
+          className="w-full mb-4 py-2.5 bg-green-600 text-white text-sm font-semibold rounded-xl hover:bg-green-700 disabled:opacity-60">
+          {buying ? "Buying..." : `⚡ Buy Now for ${fmt(buyNowPrice)}`}
+        </button>
+      )}
+      {!canBid && (
+        <p className="text-xs text-gray-500 bg-gray-50 rounded-lg p-2 mb-3">
+          The next bid would reach the Buy Now price, so Buy Now is the only way to win now.
+        </p>
+      )}
+
       {/* Bid input */}
+      {canBid && <>
       <div className="mb-3">
         <label className="block text-sm font-medium text-gray-700 mb-1">
           Your bid (min {fmt(minBid)})
@@ -175,13 +245,15 @@ export default function BidBox({ auction, onBidPlaced }) {
 
       {/* Quick bid buttons */}
       <div className="flex gap-2 mb-4">
-        {[minBid, minBid + 100, minBid + 500, minBid + 1000].map(a => (
+        {[minBid, minBid + 100, minBid + 500, minBid + 1000].filter(a => buyNowPrice === null || a < buyNowPrice).map(a => (
           <button key={a} onClick={() => setBidAmount(a)}
             className="flex-1 py-1.5 bg-gray-100 text-gray-700 text-xs rounded-lg hover:bg-blue-100 hover:text-blue-700">
             {fmt(a)}
           </button>
         ))}
       </div>
+
+      </>}
 
       {/* Auto-bid toggle */}
       <button onClick={() => setShowAutoBid(p => !p)}
@@ -192,7 +264,8 @@ export default function BidBox({ auction, onBidPlaced }) {
       {showAutoBid && (
         <div className="mt-3 p-3 bg-blue-50 rounded-xl">
           <p className="text-xs text-blue-700 font-medium mb-2">
-            Auto-bid will place bids automatically up to your max.
+            Set a maximum. We bid for you, one step above the competition, and never go above it.
+            {buyNowPrice !== null && ` You will never pay more than the Buy Now price (${fmt(buyNowPrice)}).`}
           </p>
           <div className="flex gap-2">
             <input

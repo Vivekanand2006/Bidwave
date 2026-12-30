@@ -10,26 +10,64 @@ API.interceptors.request.use((config) => {
 });
 
 // ── Auto-refresh on 401 ────────────────────────────────────
+// Many requests can fail with "token expired" at the same moment. Only ONE refresh
+// may run, otherwise the second one would reuse an already-replaced refresh token
+// and the server would treat it as theft and end the session.
+let refreshing = null;
+
+const clearSession = () => {
+  ["bw_access_token", "bw_refresh_token", "bw_user"].forEach(k => localStorage.removeItem(k));
+};
+
+const refreshSession = (staleToken) => {
+  if (refreshing) return refreshing;
+
+  const run = async () => {
+    // Another browser tab may have refreshed while we waited for the lock
+    const current = localStorage.getItem("bw_access_token");
+    if (current && current !== staleToken) return current;
+
+    const res = await axios.post("/api/auth/refresh", {
+      refreshToken: localStorage.getItem("bw_refresh_token"),
+    });
+    localStorage.setItem("bw_access_token",  res.data.accessToken);
+    localStorage.setItem("bw_refresh_token", res.data.refreshToken);
+    return res.data.accessToken;
+  };
+
+  // The Web Locks API makes tabs take turns; older browsers just skip it
+  refreshing = (navigator.locks ? navigator.locks.request("bw-refresh", run) : run())
+    .finally(() => { refreshing = null; });
+  return refreshing;
+};
+
 API.interceptors.response.use(
   (res) => res,
   async (error) => {
     const original = error.config;
-    if (
-      error.response?.status === 401 &&
-      error.response?.data?.code === "TOKEN_EXPIRED" &&
-      !original._retry
-    ) {
+    const code = error.response?.data?.code;
+
+    if (error.response?.status === 401 && code === "ACCOUNT_DISABLED") {
+      clearSession();
+      window.location.href = "/login";
+      return Promise.reject(error);
+    }
+
+    if (error.response?.status === 401 && code === "TOKEN_EXPIRED" && !original._retry) {
       original._retry = true;
       try {
-        const refreshToken = localStorage.getItem("bw_refresh_token");
-        const res = await axios.post("/api/auth/refresh", { refreshToken });
-        localStorage.setItem("bw_access_token",  res.data.accessToken);
-        localStorage.setItem("bw_refresh_token", res.data.refreshToken);
-        original.headers.Authorization = `Bearer ${res.data.accessToken}`;
+        const staleToken = (original.headers.Authorization || "").replace("Bearer ", "");
+        const accessToken = await refreshSession(staleToken);
+        original.headers.Authorization = `Bearer ${accessToken}`;
         return API(original);
-      } catch {
-        localStorage.clear();
-        window.location.href = "/login";
+      } catch (refreshError) {
+        // Only a real "your session is not valid" answer signs the user out. A server error or a
+        // dropped connection must not: the session is fine and the next try will work.
+        const status = refreshError.response?.status;
+        if (status === 401 || status === 403) {
+          clearSession();
+          window.location.href = "/login";
+        }
       }
     }
     return Promise.reject(error);
@@ -40,9 +78,13 @@ API.interceptors.response.use(
 export const signup    = (d) => API.post("/auth/signup",     d);
 export const login     = (d) => API.post("/auth/login",      d);
 export const verifyOTP = (d) => API.post("/auth/verify-otp", d);
-export const logout    = ()  => API.post("/auth/logout");
+export const logout    = ()  => API.post("/auth/logout", { refreshToken: localStorage.getItem("bw_refresh_token") });
+export const getSessions    = ()   => API.get("/auth/sessions");
+export const revokeSession  = (id) => API.delete(`/auth/sessions/${id}`);
+export const logoutAll      = ()   => API.post("/auth/logout-all");
 export const setup2FA  = ()  => API.post("/auth/2fa/setup");
 export const verify2FA = (d) => API.post("/auth/2fa/verify", d);
+export const disable2FA = (d) => API.post("/auth/2fa/disable", d);
 
 // ── Auctions ───────────────────────────────────────────────
 export const getAuctions   = (p)     => API.get("/auctions",              { params: p });
@@ -56,6 +98,7 @@ export const getCategories = ()      => API.get("/auctions/categories/all");
 // ── Bids ───────────────────────────────────────────────────
 export const placeBid       = (d)  => API.post("/bids",              d);
 export const setAutoBid     = (d)  => API.post("/bids/auto",         d);
+export const buyNow         = (d)  => API.post("/bids/buy-now",      d);
 export const getAuctionBids = (id) => API.get(`/bids/auction/${id}`);
 export const getMyBids      = ()   => API.get("/bids/my");
 

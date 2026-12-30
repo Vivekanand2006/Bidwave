@@ -9,17 +9,22 @@ export default function BidHistory({ auctionId }) {
   const { socket }  = useSocket();
   const [bids, setBids] = useState([]);
 
+  const loadBids = () => getAuctionBids(auctionId).then(res => setBids(res.data)).catch(() => {});
+  useEffect(() => { loadBids(); }, [auctionId]);
+
+  // After a reconnect, bids that arrived while we were offline are fetched again
   useEffect(() => {
-    getAuctionBids(auctionId)
-      .then(res => setBids(res.data))
-      .catch(() => {});
-  }, [auctionId]);
+    if (!socket) return;
+    const onReconnect = () => loadBids();
+    socket.io.on("reconnect", onReconnect);
+    return () => socket.io.off("reconnect", onReconnect);
+  }, [socket, auctionId]);
 
   // Listen for new bids in real-time
   useEffect(() => {
     if (!socket) return;
     const handler = (data) => {
-      if (data.auctionId !== auctionId) return;
+      if (String(data.auctionId) !== String(auctionId)) return;
       setBids(prev => [{
         id:           data.bidId,
         amount:       data.amount,

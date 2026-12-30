@@ -44,7 +44,7 @@ export default function Navbar() {
     };
     socket.on("outbid_alert", handleOutbid);
     socket.on("auction_won",  handleWon);
-    return () => { socket.off("outbid_alert"); socket.off("auction_won"); };
+    return () => { socket.off("outbid_alert", handleOutbid); socket.off("auction_won", handleWon); };
   }, [socket]);
 
   const handleLogout = async () => {
@@ -129,6 +129,8 @@ export default function Navbar() {
                       className="block px-4 py-2.5 text-sm text-gray-700 hover:bg-gray-50">My Bids</Link>
                     <Link to="/won"       onClick={() => setMenuOpen(false)}
                       className="block px-4 py-2.5 text-sm text-gray-700 hover:bg-gray-50">Won Auctions</Link>
+                    <Link to="/security"  onClick={() => setMenuOpen(false)}
+                      className="block px-4 py-2.5 text-sm text-gray-700 hover:bg-gray-50">Security (2FA)</Link>
                     <hr className="my-1" />
                     <button onClick={handleLogout}
                       className="w-full text-left px-4 py-2.5 text-sm text-red-500 hover:bg-red-50">

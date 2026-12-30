@@ -4,9 +4,15 @@ const pool        = require("../db");
 const verifyToken = require("../middleware/auth");
 const requireRole = require("../middleware/roles");
 const auditLog    = require("../utils/auditLog");
+const parseId     = require("../utils/parseId");
+const safeError   = require("../utils/safeError");
 
 // All admin routes require admin role
 router.use(verifyToken, requireRole("admin"));
+
+// Every id in a URL must be a real database id before any route runs
+router.param("id", (req, res, next, value) =>
+  parseId(value) ? next() : res.status(400).json({ error: "Invalid id." }));
 
 // ══════════════════════════════════════════════════════════
 // GET /api/admin/dashboard
@@ -49,7 +55,7 @@ router.get("/dashboard", async (req, res) => {
       recentUsers: recentUsers.rows,
     });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -58,8 +64,10 @@ router.get("/dashboard", async (req, res) => {
 // All users with full details
 // ══════════════════════════════════════════════════════════
 router.get("/users", async (req, res) => {
-  const { search, role, page = 1, limit = 20 } = req.query;
-  const offset = (parseInt(page) - 1) * parseInt(limit);
+  const { search, role } = req.query;
+  const page  = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+  const offset = (page - 1) * limit;
   const params = [];
   const conditions = ["role != 'admin'"];
 
@@ -84,11 +92,11 @@ router.get("/users", async (req, res) => {
        FROM users ${where}
        ORDER BY created_at DESC
        LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
-      [...params, parseInt(limit), offset]
+      [...params, limit, offset]
     );
     res.json({ users: result.rows, total: parseInt(count.rows[0].count) });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -98,13 +106,22 @@ router.get("/users", async (req, res) => {
 // ══════════════════════════════════════════════════════════
 router.put("/users/:id/status", async (req, res) => {
   const { isActive } = req.body;
+  const targetId = parseId(req.params.id);
+  if (!targetId || typeof isActive !== "boolean") {
+    return res.status(400).json({ error: "A valid user id and isActive (true/false) are required." });
+  }
+  if (targetId === req.user.id) {
+    return res.status(400).json({ error: "You cannot change your own account status." });
+  }
   try {
-    await pool.query("UPDATE users SET is_active = $1 WHERE id = $2", [isActive, req.params.id]);
+    // Suspending a user also ends their session (their refresh token is removed)
+    await pool.query("UPDATE users SET is_active = $1 WHERE id = $2", [isActive, targetId]);
+    if (!isActive) await pool.query("DELETE FROM refresh_sessions WHERE user_id = $1", [targetId]);
     await auditLog(req.user.id, isActive ? "USER_ACTIVATED" : "USER_SUSPENDED",
       { targetUserId: req.params.id }, req);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -117,12 +134,16 @@ router.put("/users/:id/role", async (req, res) => {
   if (!["bidder","seller","admin"].includes(role)) {
     return res.status(400).json({ error: "Invalid role." });
   }
+  if (!parseId(req.params.id)) return res.status(400).json({ error: "Invalid user id." });
+  if (parseId(req.params.id) === req.user.id) {
+    return res.status(400).json({ error: "You cannot change your own role." });
+  }
   try {
     await pool.query("UPDATE users SET role = $1 WHERE id = $2", [role, req.params.id]);
     await auditLog(req.user.id, "USER_ROLE_CHANGED", { targetUserId: req.params.id, role }, req);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -143,7 +164,7 @@ router.get("/auctions/pending", async (req, res) => {
     `);
     res.json(result.rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -152,8 +173,10 @@ router.get("/auctions/pending", async (req, res) => {
 // All auctions with full details
 // ══════════════════════════════════════════════════════════
 router.get("/auctions/all", async (req, res) => {
-  const { status, page = 1, limit = 20 } = req.query;
-  const offset = (parseInt(page) - 1) * parseInt(limit);
+  const { status } = req.query;
+  const page  = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+  const offset = (page - 1) * limit;
   const params = [];
   let where = "";
 
@@ -172,10 +195,10 @@ router.get("/auctions/all", async (req, res) => {
       ${where}
       ORDER  BY a.created_at DESC
       LIMIT  $${params.length + 1} OFFSET $${params.length + 2}
-    `, [...params, parseInt(limit), offset]);
+    `, [...params, limit, offset]);
     res.json(result.rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -192,11 +215,15 @@ router.put("/auctions/:id/approve", async (req, res) => {
           admin_note  = $1,
           approved_by = $2,
           approved_at = NOW()
-      WHERE id = $3 AND status = 'pending_approval'
+      WHERE id = $3 AND status = 'pending_approval' AND end_time > NOW()
       RETURNING *
     `, [note || null, req.user.id, req.params.id]);
 
     if (!result.rows.length) {
+      const exists = await pool.query("SELECT status, end_time FROM auctions WHERE id = $1", [req.params.id]);
+      if (exists.rows[0]?.status === "pending_approval") {
+        return res.status(400).json({ error: "This auction's end time has already passed. Reject it and ask the seller to create it again." });
+      }
       return res.status(404).json({ error: "Auction not found or not pending." });
     }
 
@@ -216,7 +243,7 @@ router.put("/auctions/:id/approve", async (req, res) => {
     await auditLog(req.user.id, "AUCTION_APPROVED", { auctionId: req.params.id }, req);
     res.json({ success: true, auction });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -257,7 +284,7 @@ router.put("/auctions/:id/reject", async (req, res) => {
     await auditLog(req.user.id, "AUCTION_REJECTED", { auctionId: req.params.id, reason }, req);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -271,7 +298,7 @@ router.delete("/auctions/:id", async (req, res) => {
     await auditLog(req.user.id, "AUCTION_FORCE_CANCELLED", { auctionId: req.params.id }, req);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -292,7 +319,7 @@ router.get("/payments/all", async (req, res) => {
     `);
     res.json(result.rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -311,7 +338,7 @@ router.get("/audit-logs", async (req, res) => {
     `);
     res.json(result.rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 

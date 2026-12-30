@@ -1,15 +1,10 @@
 import { useState, useEffect, useCallback } from "react";
-import axios from "axios";
+import client from "../api";
 import toast from "react-hot-toast";
 
-const API = (path, opts = {}) => {
-  const token = localStorage.getItem("bw_access_token");
-  return axios({
-    url: `http://localhost:5000/api/admin${path}`,
-    headers: { Authorization: `Bearer ${token}` },
-    ...opts,
-  });
-};
+// Uses the shared client: relative URLs (works on any host) and automatic token refresh,
+// so the panel keeps working after the 15-minute access token expires.
+const API = (path, opts = {}) => client({ url: `/admin${path}`, ...opts });
 
 const fmt = (n) => "₹" + Number(n).toLocaleString("en-IN");
 
@@ -60,7 +55,7 @@ export default function AdminPanel() {
   const loadUsers = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await API(`/users${search ? `?search=${search}` : ""}`);
+      const res = await API("/users", { params: search ? { search } : {} });
       setUsers(res.data.users || []);
     } catch { toast.error("Failed to load users."); }
     finally { setLoading(false); }

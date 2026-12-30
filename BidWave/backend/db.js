@@ -13,13 +13,17 @@ const pool = new Pool({
   
   host:     process.env.DB_HOST     || "localhost",
   port:     process.env.DB_PORT     || 5432,
-  database: process.env.DB_NAME     || "BidWave",
+  database: process.env.DB_NAME     || "bidwave",
   user:     process.env.DB_USER     || "postgres",
   password: process.env.DB_PASSWORD,
   max:      50,                  // raised from 20
   idleTimeoutMillis:       30000,
   connectionTimeoutMillis: 5000, // raised from 2000 — fail clearly instead of hanging silently
-  
+  // Safety nets: a query may not run (or wait for a lock) forever, and a transaction left open
+  // by a crashed request is rolled back, so it can never block an auction row indefinitely.
+  statement_timeout:                   20000,
+  idle_in_transaction_session_timeout: 30000,
+
 });
 
 pool.on("error", (err) => {

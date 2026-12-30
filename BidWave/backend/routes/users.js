@@ -4,6 +4,14 @@ const pool        = require("../db");
 const verifyToken = require("../middleware/auth");
 const requireRole = require("../middleware/roles");
 const auditLog    = require("../utils/auditLog");
+const parseId     = require("../utils/parseId");
+const safeError   = require("../utils/safeError");
+
+// Every id in a URL must be a real database id before any route runs
+router.param("id", (req, res, next, value) =>
+  parseId(value) ? next() : res.status(400).json({ error: "Invalid id." }));
+router.param("auctionId", (req, res, next, value) =>
+  parseId(value) ? next() : res.status(400).json({ error: "Invalid auctionId." }));
 
 // ══════════════════════════════════════════════════════════
 // GET /api/users/me
@@ -20,7 +28,7 @@ router.get("/me", verifyToken, async (req, res) => {
     if (!result.rows.length) return res.status(404).json({ error: "User not found." });
     res.json(result.rows[0]);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -43,7 +51,7 @@ router.put("/me", verifyToken, async (req, res) => {
     await auditLog(req.user.id, "PROFILE_UPDATE", { name, phone }, req);
     res.json(result.rows[0]);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -63,7 +71,7 @@ router.get("/watchlist", verifyToken, async (req, res) => {
     );
     res.json(result.rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -71,6 +79,7 @@ router.get("/watchlist", verifyToken, async (req, res) => {
 // POST /api/users/watchlist/:auctionId
 // ══════════════════════════════════════════════════════════
 router.post("/watchlist/:auctionId", verifyToken, async (req, res) => {
+  if (!parseId(req.params.auctionId)) return res.status(400).json({ error: "Invalid auction ID." });
   try {
     await pool.query(
       `INSERT INTO watchlist (user_id, auction_id)
@@ -79,7 +88,7 @@ router.post("/watchlist/:auctionId", verifyToken, async (req, res) => {
     );
     res.json({ message: "Added to watchlist." });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -87,6 +96,7 @@ router.post("/watchlist/:auctionId", verifyToken, async (req, res) => {
 // DELETE /api/users/watchlist/:auctionId
 // ══════════════════════════════════════════════════════════
 router.delete("/watchlist/:auctionId", verifyToken, async (req, res) => {
+  if (!parseId(req.params.auctionId)) return res.status(400).json({ error: "Invalid auction ID." });
   try {
     await pool.query(
       "DELETE FROM watchlist WHERE user_id = $1 AND auction_id = $2",
@@ -94,7 +104,7 @@ router.delete("/watchlist/:auctionId", verifyToken, async (req, res) => {
     );
     res.json({ message: "Removed from watchlist." });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -116,7 +126,7 @@ router.get("/won", verifyToken, async (req, res) => {
     );
     res.json(result.rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -133,7 +143,7 @@ router.get("/notifications", verifyToken, async (req, res) => {
     );
     res.json(result.rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -141,6 +151,7 @@ router.get("/notifications", verifyToken, async (req, res) => {
 // PUT /api/users/notifications/:id/read
 // ══════════════════════════════════════════════════════════
 router.put("/notifications/:id/read", verifyToken, async (req, res) => {
+  if (!parseId(req.params.id)) return res.status(400).json({ error: "Invalid notification ID." });
   try {
     await pool.query(
       "UPDATE notifications SET is_read = true WHERE id = $1 AND user_id = $2",
@@ -148,7 +159,7 @@ router.put("/notifications/:id/read", verifyToken, async (req, res) => {
     );
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -164,7 +175,7 @@ router.get("/all", verifyToken, requireRole("admin"), async (req, res) => {
     );
     res.json(result.rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
@@ -181,7 +192,7 @@ router.put("/:id/status", verifyToken, requireRole("admin"), async (req, res) =>
     await auditLog(req.user.id, "USER_STATUS_CHANGED", { userId: req.params.id, isActive }, req);
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 

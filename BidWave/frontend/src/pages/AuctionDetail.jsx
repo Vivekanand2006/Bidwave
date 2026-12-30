@@ -17,15 +17,17 @@ export default function AuctionDetail() {
   const [loading,  setLoading]  = useState(true);
   const [error,    setError]    = useState(null);
   const [viewers,  setViewers]  = useState(0);
+  const [offsetMs, setOffsetMs] = useState(0);   // server clock minus this device's clock
 
   // ── Load auction — public route, no auth needed ──────────
-  const load = useCallback(() => {
-    setLoading(true);
+  const load = useCallback((silent = false) => {
+    if (!silent) setLoading(true);
     setError(null);
     getAuction(id)
       .then(res => {
         // API returns { auction, bids } OR just the auction object
         const data = res.data?.auction || res.data;
+        if (res.data?.server_time) setOffsetMs(new Date(res.data.server_time) - Date.now());
         setAuction(data);
       })
       .catch((err) => {
@@ -94,7 +96,7 @@ export default function AuctionDetail() {
       </p>
       <div className="flex gap-3 justify-center mt-6">
         <button
-          onClick={load}
+          onClick={() => load()}
           className="px-5 py-2 bg-blue-600 text-white rounded-xl text-sm font-semibold hover:bg-blue-700"
         >
           🔄 Try Again
@@ -213,12 +215,12 @@ export default function AuctionDetail() {
           {/* Countdown */}
           {auction.status === "active" && (
             <div className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm">
-              <Countdown endTime={auction.end_time} onExpire={load} />
+              <Countdown endTime={auction.end_time} offsetMs={offsetMs} onExpire={() => load(true)} />
             </div>
           )}
 
           {/* Bid box */}
-          <BidBox auction={auction} onBidPlaced={load} />
+          <BidBox auction={auction} offsetMs={offsetMs} onBidPlaced={() => load(true)} />
 
           {/* Auction details */}
           <div className="bg-white rounded-2xl border border-gray-100 p-5 shadow-sm">

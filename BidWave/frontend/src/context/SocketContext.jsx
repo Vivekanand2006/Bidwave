@@ -17,21 +17,21 @@ export function SocketProvider({ children }) {
       socketRef.current = null;
     }
 
-    // Create new socket with current token
-    const token = localStorage.getItem("bw_access_token");
-
+    // "auth" is a function, so every (re)connection sends the NEWEST token,
+    // not the one that was current when the page first loaded.
     const newSocket = io(window.location.origin, {
-      auth:       { token: token || "" },
+      auth:       (cb) => cb({ token: localStorage.getItem("bw_access_token") || "" }),
       transports: ["websocket", "polling"],
-      reconnection:        true,
-      reconnectionAttempts: 5,
+      reconnection:         true,
+      reconnectionAttempts: Infinity,   // a server restart longer than a few seconds must not end live updates
       reconnectionDelay:    1000,
+      reconnectionDelayMax: 10000,
     });
 
     newSocket.on("connect", () => {
       setConnected(true);
-      // Join personal room for notifications if logged in
-      if (user?.id) {
+      // Rooms are lost on every disconnect, so the private room is rejoined each time
+      if (localStorage.getItem("bw_access_token")) {
         newSocket.emit("join_user_room");
       }
     });

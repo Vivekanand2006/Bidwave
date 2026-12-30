@@ -13,6 +13,7 @@ import WonAuctions    from "./pages/WonAuctions";
 import MyBids         from "./pages/MyBids";
 import Watchlist      from "./pages/Watchlist";
 import AdminPanel     from "./pages/AdminPanel";
+import Security       from "./pages/Security";
 import PaymentSuccess from "./pages/PaymentSuccess";
 import PaymentCancel  from "./pages/PaymentCancel";
 
@@ -57,6 +58,7 @@ function AppRoutes() {
         <Route path="/my-bids"    element={<PrivateRoute><MyBids /></PrivateRoute>} />
         <Route path="/watchlist"  element={<PrivateRoute><Watchlist /></PrivateRoute>} />
         <Route path="/won"        element={<PrivateRoute><WonAuctions /></PrivateRoute>} />
+        <Route path="/security"   element={<PrivateRoute><Security /></PrivateRoute>} />
 
         {/* Seller only */}
         <Route path="/create-auction" element={

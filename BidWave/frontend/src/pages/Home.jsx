@@ -15,6 +15,7 @@ export default function Home() {
   const [watchlist,  setWatchlist]  = useState([]);
   const [loading,    setLoading]    = useState(true);
   const [search,     setSearch]     = useState("");
+  const [query,      setQuery]      = useState("");   // the search text actually sent to the server
   const [category,   setCategory]   = useState("");
   const [sort,       setSort]       = useState("end_time");
   const [page,       setPage]       = useState(1);
@@ -22,14 +23,20 @@ export default function Home() {
 
   const load = useCallback(() => {
     setLoading(true);
-    getAuctions({ search, category, sort, page, limit: 12 })
+    getAuctions({ search: query, category, sort, page, limit: 12 })
       .then(res => {
         setAuctions(res.data.auctions || []);
         setPagination(res.data.pagination || {});
       })
       .catch(() => toast.error("Failed to load auctions."))
       .finally(() => setLoading(false));
-  }, [search, category, sort, page]);
+  }, [query, category, sort, page]);
+
+  // One request after 350 ms of silence instead of one per key press
+  useEffect(() => {
+    const t = setTimeout(() => setQuery(search.trim()), 350);
+    return () => clearTimeout(t);
+  }, [search]);
 
   useEffect(() => { load(); }, [load]);
 
@@ -110,7 +117,7 @@ export default function Home() {
           <select
             className="border border-gray-200 rounded-lg px-3 py-1.5 text-sm text-gray-600 focus:outline-none bg-white"
             value={sort}
-            onChange={e => setSort(e.target.value)}>
+            onChange={e => { setSort(e.target.value); setPage(1); }}>
             <option value="end_time">Ending Soon</option>
             <option value="current_price">Lowest Price</option>
             <option value="total_bids">Most Bids</option>

@@ -3,132 +3,142 @@ const pool     = require("../db");
 const auditLog = require("./auditLog");
 const { sendAuctionWonEmail } = require("./mailer");
 
-// ── Runs every minute — checks for expired auctions ───────
-module.exports = (io) => {
-  cron.schedule("* * * * *", async () => {
-    const client = await pool.connect();
-    try {
-      await client.query("BEGIN");
+// ── Decide the result of an auction (runs inside a transaction that already
+//    holds the lock on the auction row) ──────────────────
+// Used by the scheduler below and by Buy Now, so both end an auction in exactly the same way.
+async function finalizeAuction(client, auction) {
+  const top = await client.query(`
+    SELECT b.*, u.email, u.name
+    FROM   bids b JOIN users u ON u.id = b.bidder_id
+    WHERE  b.auction_id = $1
+    ORDER  BY b.amount DESC, b.id ASC
+    LIMIT  1
+  `, [auction.id]);
 
-      // Find all active auctions that have passed end_time
-      const expiredResult = await client.query(`
-        SELECT a.*, u.email AS seller_email, u.name AS seller_name
-        FROM   auctions a
-        JOIN   users    u ON u.id = a.seller_id
-        WHERE  a.status   = 'active'
-          AND  a.end_time < NOW()
-        FOR UPDATE SKIP LOCKED
-      `);
+  const result = { auctionId: auction.id, title: auction.title, winner: null, reason: null };
 
-      for (const auction of expiredResult.rows) {
-        // Find the highest bid for this auction
-        const highestBid = await client.query(`
-          SELECT b.*, u.email, u.name
-          FROM   bids b
-          JOIN   users u ON u.id = b.bidder_id
-          WHERE  b.auction_id = $1
-          ORDER  BY b.amount DESC
-          LIMIT  1
-        `, [auction.id]);
+  if (!top.rows.length) {
+    await client.query("UPDATE auctions SET status = 'closed' WHERE id = $1", [auction.id]);
+    result.reason = "no_bids";
+    return result;
+  }
 
-        if (highestBid.rows.length === 0) {
-          // No bids — close with no winner
-          await client.query(
-            "UPDATE auctions SET status = 'closed' WHERE id = $1",
-            [auction.id]
-          );
-          console.log(`Auction ${auction.id} closed — no bids`);
+  const winner = top.rows[0];
+  // NUMERIC columns come back from pg as strings, so compare as numbers
+  // (as text, "9000.00" < "10000.00" is false).
+  const reserve = auction.reserve_price === null ? null : Number(auction.reserve_price);
+  if (reserve !== null && Number(winner.amount) < reserve) {
+    await client.query("UPDATE auctions SET status = 'closed' WHERE id = $1", [auction.id]);
+    result.reason = "reserve_not_met";
+    return result;
+  }
 
-        } else {
-          const winner = highestBid.rows[0];
+  await client.query(`
+    UPDATE auctions SET status = 'closed', winner_id = $1, winning_bid_id = $2 WHERE id = $3
+  `, [winner.bidder_id, winner.id, auction.id]);
+  await client.query("UPDATE bids SET status = 'won' WHERE id = $1", [winner.id]);
+  await client.query("UPDATE bids SET status = 'outbid' WHERE auction_id = $1 AND id != $2", [auction.id, winner.id]);
 
-          // Check reserve price
-          if (auction.reserve_price && winner.amount < auction.reserve_price) {
-            // Reserve not met — close without winner
-            await client.query(
-              "UPDATE auctions SET status = 'closed' WHERE id = $1",
-              [auction.id]
-            );
-            console.log(`Auction ${auction.id} closed — reserve not met`);
+  await client.query(`
+    INSERT INTO payments (auction_id, winner_id, amount, idempotency_key, status)
+    VALUES ($1, $2, $3, $4, 'pending')
+    ON CONFLICT (idempotency_key) DO NOTHING
+  `, [auction.id, winner.bidder_id, winner.amount, `auction_${auction.id}_winner_${winner.bidder_id}`]);
 
-          } else {
-            // Close auction with winner
-            await client.query(`
-              UPDATE auctions
-              SET    status         = 'closed',
-                     winner_id      = $1,
-                     winning_bid_id = $2
-              WHERE  id             = $3
-            `, [winner.bidder_id, winner.id, auction.id]);
+  await client.query(`
+    INSERT INTO notifications (user_id, type, title, message, data)
+    VALUES ($1, 'auction_won', $2, $3, $4)
+  `, [
+    winner.bidder_id,
+    `You won "${auction.title.slice(0, 150)}"!`,   // the column holds 200 characters
+    `Congratulations! Your bid of ₹${winner.amount} won the auction.`,
+    JSON.stringify({ auction_id: auction.id, amount: winner.amount }),
+  ]);
+  result.winner = winner;
+  return result;
+}
 
-            // Mark winning bid
-            await client.query(
-              "UPDATE bids SET status = 'won' WHERE id = $1",
-              [winner.id]
-            );
+// ── Close one expired auction in its own transaction ──────
+// Returns what must be announced AFTER the commit (or null if it was
+// skipped because another process or a bid currently holds the row).
+async function closeOne(auctionId) {
+  let client;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
 
-            // Mark all other bids as outbid
-            await client.query(`
-              UPDATE bids
-              SET    status = 'outbid'
-              WHERE  auction_id = $1
-                AND  id        != $2
-            `, [auction.id, winner.id]);
-
-            // Create payment record
-            const idempotencyKey = `auction_${auction.id}_winner_${winner.bidder_id}`;
-            await client.query(`
-              INSERT INTO payments
-                (auction_id, winner_id, amount, idempotency_key, status)
-              VALUES ($1, $2, $3, $4, 'pending')
-              ON CONFLICT (idempotency_key) DO NOTHING
-            `, [auction.id, winner.bidder_id, winner.amount, idempotencyKey]);
-
-            // Create notification for winner
-            await client.query(`
-              INSERT INTO notifications
-                (user_id, type, title, message, data)
-              VALUES ($1, 'auction_won', $2, $3, $4)
-            `, [
-              winner.bidder_id,
-              `You won "${auction.title}"!`,
-              `Congratulations! Your bid of ₹${winner.amount} won the auction.`,
-              JSON.stringify({ auction_id: auction.id, amount: winner.amount }),
-            ]);
-
-            // Emit to Socket.io room
-            io.to(`auction_${auction.id}`).emit("auction_closed", {
-              auctionId:  auction.id,
-              winnerId:   winner.bidder_id,
-              winnerName: winner.name,
-              amount:     winner.amount,
-            });
-
-            console.log(`✅ Auction ${auction.id} closed — winner: ${winner.name} (₹${winner.amount})`);
-
-            // Send winner email (async — don't await to not block cron)
-            sendAuctionWonEmail(winner.email, winner.name, auction.title, winner.amount)
-              .catch(err => console.error("Winner email failed:", err.message));
-
-            // Audit log
-            await auditLog(null, "AUCTION_CLOSED", {
-              auction_id: auction.id,
-              winner_id:  winner.bidder_id,
-              amount:     winner.amount,
-            });
-          }
-        }
-      }
-
-      await client.query("COMMIT");
-
-    } catch (err) {
+    // SKIP LOCKED: a bid being placed (or another server instance closing this
+    // auction) holds the lock, so we leave it for the next run.
+    // Locks only the auction row, not the seller's user row.
+    const locked = await client.query(`
+      SELECT * FROM auctions
+      WHERE  id = $1 AND status = 'active' AND end_time < NOW()
+      FOR UPDATE SKIP LOCKED
+    `, [auctionId]);
+    if (!locked.rows.length) {
       await client.query("ROLLBACK");
-      console.error("Auction closer error:", err.message);
-    } finally {
-      client.release();
+      return null;
     }
-  });
 
+    const result = await finalizeAuction(client, locked.rows[0]);
+    await client.query("COMMIT");
+    return result;
+  } catch (err) {
+    if (client) await client.query("ROLLBACK").catch(() => {});
+    console.error(`Auction closer error (auction ${auctionId}):`, err.message);
+    return null;
+  } finally {
+    if (client) client.release();
+  }
+}
+
+// ── Tell everyone, but only AFTER the commit ──────────────
+function announce(result, io) {
+  const w = result.winner;
+  io?.to(`auction_${result.auctionId}`).emit("auction_closed", {
+    auctionId:  result.auctionId,
+    winnerId:   w ? w.bidder_id : null,
+    winnerName: w ? w.name : null,
+    amount:     w ? w.amount : null,
+    reason:     result.reason,
+  });
+  if (w) {
+    io?.to(`user_${w.bidder_id}`).emit("auction_won", { auctionId: result.auctionId, amount: w.amount });
+    sendAuctionWonEmail(w.email, w.name, result.title, w.amount)
+      .catch(err => console.error("Winner email failed:", err.message));
+    auditLog(null, "AUCTION_CLOSED", { auction_id: result.auctionId, winner_id: w.bidder_id, amount: w.amount });
+  } else {
+    auditLog(null, "AUCTION_CLOSED_NO_WINNER", { auction_id: result.auctionId, reason: result.reason });
+  }
+}
+
+// ── Find expired auctions and close each one ──────────────
+let running = false;
+async function closeExpiredAuctions(io) {
+  if (running) return [];          // never overlap with a previous run
+  running = true;
+  const closed = [];
+  try {
+    const due = await pool.query("SELECT id FROM auctions WHERE status = 'active' AND end_time < NOW()");
+    for (const row of due.rows) {
+      const result = await closeOne(row.id);
+      if (!result) continue;
+      closed.push(result);
+      announce(result, io);
+    }
+  } catch (err) {
+    console.error("Auction closer error:", err.message);
+  } finally {
+    running = false;
+  }
+  return closed;
+}
+
+// ── Runs every minute ─────────────────────────────────────
+module.exports = (io) => {
+  cron.schedule("* * * * *", () => { closeExpiredAuctions(io); });
   console.log("⏰ Auction closer cron job started — running every minute");
 };
+module.exports.closeExpiredAuctions = closeExpiredAuctions;
+module.exports.finalizeAuction = finalizeAuction;
+module.exports.announce = announce;

@@ -16,18 +16,17 @@ CREATE TABLE IF NOT EXISTS users (
                       CHECK (role IN ('bidder','seller','admin')),
   phone               VARCHAR(20),
   avatar_url          TEXT,
-  refresh_token       TEXT,
   totp_secret         VARCHAR(100),
   two_fa_enabled      BOOLEAN       DEFAULT false,
   failed_attempts     INTEGER       DEFAULT 0,
-  locked_until        TIMESTAMP,
+  locked_until        TIMESTAMPTZ,
   stripe_customer_id  VARCHAR(100),
   is_verified         BOOLEAN       DEFAULT false,
   is_active           BOOLEAN       DEFAULT true,
   otp                 VARCHAR(10),
-  otp_expiry          TIMESTAMP,
-  created_at          TIMESTAMP     DEFAULT NOW(),
-  updated_at          TIMESTAMP     DEFAULT NOW()
+  otp_expiry          TIMESTAMPTZ,
+  created_at          TIMESTAMPTZ     DEFAULT NOW(),
+  updated_at          TIMESTAMPTZ     DEFAULT NOW()
 );
 
 -- ── categories ────────────────────────────────────────────
@@ -36,7 +35,7 @@ CREATE TABLE IF NOT EXISTS categories (
   name        VARCHAR(100) NOT NULL UNIQUE,
   slug        VARCHAR(100) NOT NULL UNIQUE,
   description TEXT,
-  created_at  TIMESTAMP    DEFAULT NOW()
+  created_at  TIMESTAMPTZ    DEFAULT NOW()
 );
 
 INSERT INTO categories (name, slug, description) VALUES
@@ -64,17 +63,17 @@ CREATE TABLE IF NOT EXISTS auctions (
   buy_now_price   NUMERIC(12,2),
   winner_id       INTEGER        REFERENCES users(id),
   winning_bid_id  INTEGER,
-  start_time      TIMESTAMP      NOT NULL,
-  end_time        TIMESTAMP      NOT NULL,
+  start_time      TIMESTAMPTZ      NOT NULL,
+  end_time        TIMESTAMPTZ      NOT NULL,
   status          VARCHAR(20)    NOT NULL DEFAULT 'pending_approval'
                   CHECK (status IN ('draft','pending_approval','active','closed','cancelled','sold')),
   admin_note      TEXT,
   approved_by     INTEGER        REFERENCES users(id),
-  approved_at     TIMESTAMP,
+  approved_at     TIMESTAMPTZ,
   total_bids      INTEGER        DEFAULT 0,
   total_views     INTEGER        DEFAULT 0,
-  created_at      TIMESTAMP      DEFAULT NOW(),
-  updated_at      TIMESTAMP      DEFAULT NOW()
+  created_at      TIMESTAMPTZ      DEFAULT NOW(),
+  updated_at      TIMESTAMPTZ      DEFAULT NOW()
 );
 
 -- ── bids ──────────────────────────────────────────────────
@@ -87,7 +86,7 @@ CREATE TABLE IF NOT EXISTS bids (
   status        VARCHAR(20)    DEFAULT 'active'
                 CHECK (status IN ('active','outbid','won','refunded')),
   ip_address    VARCHAR(50),
-  placed_at     TIMESTAMP      DEFAULT NOW()
+  placed_at     TIMESTAMPTZ      DEFAULT NOW()
 );
 
 ALTER TABLE auctions
@@ -102,7 +101,7 @@ CREATE TABLE IF NOT EXISTS auto_bids (
   bidder_id     INTEGER        NOT NULL REFERENCES users(id)    ON DELETE CASCADE,
   max_amount    NUMERIC(12,2)  NOT NULL,
   is_active     BOOLEAN        DEFAULT true,
-  created_at    TIMESTAMP      DEFAULT NOW(),
+  created_at    TIMESTAMPTZ      DEFAULT NOW(),
   UNIQUE (auction_id, bidder_id)
 );
 
@@ -121,8 +120,8 @@ CREATE TABLE IF NOT EXISTS payments (
   refunded            BOOLEAN        DEFAULT false,
   refund_id           VARCHAR(200),
   refund_reason       TEXT,
-  paid_at             TIMESTAMP,
-  created_at          TIMESTAMP      DEFAULT NOW()
+  paid_at             TIMESTAMPTZ,
+  created_at          TIMESTAMPTZ      DEFAULT NOW()
 );
 
 -- ── watchlist ─────────────────────────────────────────────
@@ -130,7 +129,7 @@ CREATE TABLE IF NOT EXISTS watchlist (
   id          SERIAL PRIMARY KEY,
   user_id     INTEGER   NOT NULL REFERENCES users(id)    ON DELETE CASCADE,
   auction_id  INTEGER   NOT NULL REFERENCES auctions(id) ON DELETE CASCADE,
-  added_at    TIMESTAMP DEFAULT NOW(),
+  added_at    TIMESTAMPTZ DEFAULT NOW(),
   UNIQUE (user_id, auction_id)
 );
 
@@ -143,7 +142,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   message     TEXT,
   data        JSONB,
   is_read     BOOLEAN       DEFAULT false,
-  created_at  TIMESTAMP     DEFAULT NOW()
+  created_at  TIMESTAMPTZ     DEFAULT NOW()
 );
 
 -- ── audit_logs ────────────────────────────────────────────
@@ -156,7 +155,7 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   details     JSONB,
   ip_address  VARCHAR(50),
   user_agent  TEXT,
-  created_at  TIMESTAMP     DEFAULT NOW()
+  created_at  TIMESTAMPTZ     DEFAULT NOW()
 );
 
 -- ── auction_images ────────────────────────────────────────
@@ -165,7 +164,7 @@ CREATE TABLE IF NOT EXISTS auction_images (
   auction_id  INTEGER NOT NULL REFERENCES auctions(id) ON DELETE CASCADE,
   url         TEXT    NOT NULL,
   is_primary  BOOLEAN DEFAULT false,
-  created_at  TIMESTAMP DEFAULT NOW()
+  created_at  TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- ── Indexes ───────────────────────────────────────────────
@@ -200,12 +199,26 @@ CREATE TRIGGER trigger_auctions_updated_at
   BEFORE UPDATE ON auctions
   FOR EACH ROW EXECUTE FUNCTION update_updated_at();
 
+-- ── Signed-in devices: one row per login, so several devices can be signed in at once ──
+CREATE TABLE IF NOT EXISTS refresh_sessions (
+  id           SERIAL PRIMARY KEY,
+  user_id      INTEGER      NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash   VARCHAR(64)  NOT NULL UNIQUE,   -- SHA-256 of the current refresh token
+  prev_hash    VARCHAR(64),                    -- the token it replaced (spots a stolen, reused token)
+  user_agent   VARCHAR(255),
+  created_at   TIMESTAMPTZ  DEFAULT NOW(),
+  last_used_at TIMESTAMPTZ  DEFAULT NOW(),
+  expires_at   TIMESTAMPTZ  NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_refresh_sessions_user ON refresh_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_refresh_sessions_prev ON refresh_sessions(prev_hash);
+
 -- ── Admin seed user (password: admin123) ─────────────────
 INSERT INTO users (name, email, password, role, is_verified, is_active)
 VALUES (
   'BidWave Admin',
   'admin@bidwave.com',
-  '$2b$10$92IXUNpkjO0rOQ5byMi.Ye4oKoEa3Ro9llC/.og/at2.uheWG/igi',
+  '$2a$10$lHq4oOaW/kDNYGUQMQjasu7KzfcQ7EQwy4iWyLKwnjWd68aq8o/4W',
   'admin', true, true
 ) ON CONFLICT (email) DO NOTHING;
 
@@ -214,7 +227,7 @@ INSERT INTO users (name, email, password, role, is_verified, is_active)
 VALUES (
   'Test Seller',
   'seller@demo.com',
-  '$2b$10$TLkAy8Kd9C4xHJ5M1zVKce6.b3m9VcG8m3R5OJVlSq7uAH.MHPK0O',
+  '$2a$10$KHmUz5jKh0TYzgVu62gIseSZwX355RJTFo/Gi30Gs24ycEJIJSDmO',
   'seller', true, true
 ) ON CONFLICT (email) DO NOTHING;
 
@@ -223,7 +236,7 @@ INSERT INTO users (name, email, password, role, is_verified, is_active)
 VALUES (
   'Test Bidder',
   'bidder@demo.com',
-  '$2b$10$TLkAy8Kd9C4xHJ5M1zVKce6.b3m9VcG8m3R5OJVlSq7uAH.MHPK0O',
+  '$2a$10$KHmUz5jKh0TYzgVu62gIseSZwX355RJTFo/Gi30Gs24ycEJIJSDmO',
   'bidder', true, true
 ) ON CONFLICT (email) DO NOTHING;
 
@@ -242,7 +255,7 @@ INSERT INTO auctions (
 SELECT
   (SELECT id FROM users WHERE email = 'seller@demo.com'),
   c.id,
-  a.title, a.desc,
+  a.title, a.item_description,
   a.price, a.price, a.inc,
   NOW(), NOW() + a.dur::INTERVAL,
   'active',
@@ -280,7 +293,7 @@ FROM (VALUES
    'Rare Indian stamps from 1950s-1970s, 200+ stamps mint condition.',
    8000, 200, '6 days',
    'https://upload.wikimedia.org/wikipedia/commons/thumb/8/85/Indian_stamps.jpg/640px-Indian_stamps.jpg')
-) AS a(title, desc, price, inc, dur, img)
+) AS a(title, item_description, price, inc, dur, img)
 JOIN categories c ON c.slug = CASE
   WHEN a.title LIKE '%MacBook%' OR a.title LIKE '%iPhone%' OR a.title LIKE '%PlayStation%' OR a.title LIKE '%Samsung%' THEN 'electronics'
   WHEN a.title LIKE '%Painting%' THEN 'art'

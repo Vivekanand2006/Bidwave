@@ -12,7 +12,7 @@ export default function Login() {
   const [password, setPassword] = useState("");
   const [loading,  setLoading]  = useState(false);
   const [otpMode,  setOtpMode]  = useState(false);
-  const [userId,   setUserId]   = useState(null);
+  const [tempToken, setTempToken] = useState(null);
   const [otp,      setOtp]      = useState("");
 
   const handleLogin = useCallback(async () => {
@@ -22,8 +22,7 @@ export default function Login() {
       const res = await login({ email, password });
       if (res.data.requiresOTP) {
         setOtpMode(true);
-        setUserId(res.data.userId);
-        toast("OTP sent to your email.", { icon: "📧" });
+        setTempToken(res.data.tempToken);
       } else {
         loginUser(
           { accessToken: res.data.accessToken, refreshToken: res.data.refreshToken },
@@ -40,10 +39,10 @@ export default function Login() {
   }, [email, password, loginUser, navigate]);
 
   const handleOTP = useCallback(async () => {
-    if (!otp) { toast.error("Enter the OTP."); return; }
+    if (!otp) { toast.error("Enter the 6-digit code."); return; }
     setLoading(true);
     try {
-      const res = await verifyOTP({ userId, otp });
+      const res = await verifyOTP({ tempToken, otp });
       loginUser(
         { accessToken: res.data.accessToken, refreshToken: res.data.refreshToken },
         res.data.user
@@ -51,11 +50,12 @@ export default function Login() {
       navigate("/");
       toast.success("Logged in successfully!");
     } catch (err) {
-      toast.error(err.response?.data?.error || "Invalid OTP.");
+      toast.error(err.response?.data?.error || "Invalid code.");
+      if (err.response?.status === 401 && /expired/i.test(err.response?.data?.error || "")) { setOtpMode(false); setOtp(""); }
     } finally {
       setLoading(false);
     }
-  }, [otp, userId, loginUser, navigate]);
+  }, [otp, tempToken, loginUser, navigate]);
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-blue-900 to-indigo-800 flex items-center justify-center p-4">
@@ -101,19 +101,22 @@ export default function Login() {
           </>
         ) : (
           <>
-            <p className="text-sm text-gray-600 text-center mb-4">Enter the 6-digit OTP sent to your email.</p>
+            <p className="text-sm text-gray-600 text-center mb-4">Enter the 6-digit code from your authenticator app.</p>
             <input
               type="text"
               maxLength={6}
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              autoFocus
               className="w-full border border-gray-300 rounded-xl px-4 py-3 text-center text-2xl tracking-widest font-bold focus:outline-none focus:ring-2 focus:ring-blue-500"
               placeholder="000000"
               value={otp}
-              onChange={(e) => setOtp(e.target.value)}
+              onChange={(e) => setOtp(e.target.value.replace(/\D/g, ""))}
               onKeyDown={(e) => e.key === "Enter" && handleOTP()}
             />
             <button onClick={handleOTP} disabled={loading}
               className="w-full mt-4 py-3 bg-blue-600 text-white font-semibold rounded-xl hover:bg-blue-700 disabled:opacity-60">
-              {loading ? "Verifying..." : "Verify OTP"}
+              {loading ? "Verifying..." : "Verify code"}
             </button>
             <button onClick={() => setOtpMode(false)}
               className="w-full mt-2 py-2 text-sm text-gray-400 hover:text-gray-600">
@@ -126,12 +129,14 @@ export default function Login() {
           Don't have an account?{" "}
           <Link to="/signup" className="text-blue-600 font-semibold hover:underline">Register</Link>
         </p>
+        {import.meta.env.DEV && (
         <div className="mt-5 p-3 bg-gray-50 rounded-xl text-xs text-gray-400">
           <p className="font-semibold mb-1">Demo:</p>
           <p>Bidder: bidder@demo.com / demo123</p>
           <p>Seller: seller@demo.com / demo123</p>
           <p>Admin: admin@bidwave.com / admin123</p>
         </div>
+        )}
       </div>
     </div>
   );

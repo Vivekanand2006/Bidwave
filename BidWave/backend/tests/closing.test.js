@@ -126,9 +126,46 @@ test("one failing auction does not stop the others from closing", async () => {
 test("two servers closing at the same time never close an auction twice", async () => {
   const batch = [];
   for (let i = 0; i < 12; i++) batch.push(await expiredAuction({ bids: [1010, 1020] }));
-  const otherProcess = () => new Promise((resolve) => execFile("node",
-    ["-e", "require('./utils/auctionCloser').closeExpiredAuctions(null).then(r => { console.log(r.length); process.exit(0); })"],
-    { cwd: h.ROOT, env: { ...process.env } }, (err, out) => resolve(Number((out || "0").trim().split("\n").pop()))));
+  const otherProcess = () => new Promise((resolve, reject) => {
+  const script = `
+    const pool = require("./db");
+    const { closeExpiredAuctions } = require("./utils/auctionCloser");
+
+    closeExpiredAuctions(null)
+      .then(async results => {
+        console.log("CLOSER_RESULT=" + results.length);
+        await pool.end();
+      })
+      .catch(async err => {
+        console.error("CLOSER_ERROR:", err.stack || err);
+        await pool.end().catch(() => {});
+        process.exitCode = 1;
+      });
+  `;
+
+  execFile(
+    process.execPath,
+    ["-e", script],
+    { cwd: h.ROOT, env: { ...process.env }, timeout: 30000 },
+    (err, stdout, stderr) => {
+      if (err) {
+        return reject(new Error(
+          "Second server failed:\n" + stderr + "\n" + stdout
+        ));
+      }
+
+      const match = stdout.match(/CLOSER_RESULT=(\d+)/);
+
+      if (!match) {
+        return reject(new Error(
+          "Could not read closer result:\n" + stdout + "\n" + stderr
+        ));
+      }
+
+      resolve(Number(match[1]));
+    }
+  );
+});
   const [mine, theirs] = await Promise.all([closeExpiredAuctions(null).then(r => r.length), otherProcess()]);
   for (const { a } of batch) {
     assert.equal((await payments(a.id)).length, 1, `auction ${a.id} payment rows`);

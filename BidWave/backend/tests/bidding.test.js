@@ -77,7 +77,17 @@ async function checkInvariants(auctionId, start, inc, results) {
   assert.equal(a.total_bids, bids.length, "total_bids does not match saved bids");
   assert.equal(bids.filter(b => b.status === "active").length, bids.length ? 1 : 0, "not exactly one active bid");
   assert.equal(results.filter(r => r.status === 201).length, bids.length, "success responses do not match saved bids");
-  assert.ok(results.every(r => r.status === 201 || r.status === 400), "unexpected status " + results.map(r => r.status));
+  const errors = results
+  .filter(r => r.status >= 500)
+  .map(r => ({
+    status: r.status,
+    error: r.body?.error ?? r.body
+  }));
+
+assert.ok(
+  results.every(r => r.status === 201 || r.status === 400),
+  "Unexpected server responses: " + JSON.stringify(errors)
+);
 }
 
 test("100 people bid the SAME amount at once: exactly one wins, no double bid", async () => {
@@ -98,6 +108,7 @@ test("100 successful bids on 100 different auctions at once all succeed (pool-de
   const users = await makeBidders(100);
   const auctions = await Promise.all(users.map(() => h.makeAuction(seller.id)));
   const results = await Promise.all(users.map((u, i) => bid(u, auctions[i].id, 1010)));
+console.error("SERVER LOG:\n", srv.getLog());
   assert.equal(results.filter(r => r.status === 201).length, 100, `statuses: ${[...new Set(results.map(r => r.status))]}`);
   assert.ok(srv.alive(), "server crashed");
   const saved = (await h.pool.query("SELECT COUNT(*)::int n FROM bids WHERE auction_id = ANY($1)", [auctions.map(a => a.id)])).rows[0].n;

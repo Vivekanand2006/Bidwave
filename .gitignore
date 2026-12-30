@@ -1,0 +1,18 @@
+
+# Local secrets
+**/.env
+**/.env.*
+!**/.env.example
+
+# Installed dependencies and build output
+**/node_modules/
+**/dist/
+
+# Uploaded local images
+BidWave/backend/uploads/*
+!BidWave/backend/uploads/.gitkeep
+
+# Local archives and database backups
+/BidWave-project-*.zip
+*.dump
+*.backup

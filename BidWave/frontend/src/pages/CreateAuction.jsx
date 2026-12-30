@@ -1,8 +1,23 @@
 import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
-import { createAuction, getCategories } from "../api";
-import axios from "axios";
+import { createAuction, getCategories, uploadImage } from "../api";
 import toast from "react-hot-toast";
+
+// Defined OUTSIDE the page: a component created inside another component is a brand-new
+// component on every render, which makes the browser drop the input focus after each key press.
+const Field = ({ label, required, hint, ...props }) => (
+  <div className="mb-4">
+    <label className="block text-sm font-medium text-gray-700 mb-1">
+      {label}{required && <span className="text-red-500 ml-0.5">*</span>}
+    </label>
+    <input
+      className="w-full border border-gray-300 rounded-xl px-4 py-2.5 text-sm
+                 focus:outline-none focus:ring-2 focus:ring-blue-500"
+      {...props}
+    />
+    {hint && <p className="text-xs text-gray-400 mt-1">{hint}</p>}
+  </div>
+);
 
 export default function CreateAuction() {
   const navigate    = useNavigate();
@@ -39,17 +54,11 @@ export default function CreateAuction() {
     formData.append("image", file);
 
     try {
-      const token = localStorage.getItem("bw_access_token");
-      const res = await axios.post("http://localhost:5000/api/upload/image", formData, {
-        headers: {
-          "Content-Type":  "multipart/form-data",
-          "Authorization": `Bearer ${token}`,
-        },
-      });
+      const res = await uploadImage(formData);   // shared client: works on any host and refreshes expired tokens
       setImageUrl(res.data.url);
       toast.success("Image uploaded!");
     } catch (err) {
-      toast.error("Image upload failed. Try again.");
+      toast.error(err.response?.data?.error || "Image upload failed. Try again.");
       setImagePreview("");
     } finally {
       setUploading(false);
@@ -71,9 +80,16 @@ export default function CreateAuction() {
       toast.error("End time must be in the future.");
       return;
     }
+    const start = Number(form.startPrice), reserve = Number(form.reservePrice), buyNow = Number(form.buyNowPrice);
+    if (form.reservePrice && reserve < start) { toast.error("Reserve price cannot be lower than the start price."); return; }
+    if (form.buyNowPrice && buyNow <= Math.max(start, reserve || 0)) {
+      toast.error("Buy Now price must be higher than the start and reserve price."); return;
+    }
     setLoading(true);
     try {
-      await createAuction({ ...form, imageUrl });
+      // The date picker gives local time with no time zone. Convert it here, in the user's
+      // own browser, so the server never has to guess which time zone was meant.
+      await createAuction({ ...form, endTime: new Date(form.endTime).toISOString(), imageUrl });
       toast.success("Auction submitted for admin approval! 🎉");
       toast("You'll be notified once it goes live.", { icon: "📧", duration: 4000 });
       navigate("/dashboard");
@@ -83,20 +99,6 @@ export default function CreateAuction() {
       setLoading(false);
     }
   };
-
-  const Field = ({ label, required, hint, ...props }) => (
-    <div className="mb-4">
-      <label className="block text-sm font-medium text-gray-700 mb-1">
-        {label}{required && <span className="text-red-500 ml-0.5">*</span>}
-      </label>
-      <input
-        className="w-full border border-gray-300 rounded-xl px-4 py-2.5 text-sm
-                   focus:outline-none focus:ring-2 focus:ring-blue-500"
-        {...props}
-      />
-      {hint && <p className="text-xs text-gray-400 mt-1">{hint}</p>}
-    </div>
-  );
 
   return (
     <div className="max-w-2xl mx-auto px-4 py-8">
@@ -219,7 +221,7 @@ export default function CreateAuction() {
           />
           <Field
             label="Bid Increment (₹)"
-            type="number" min="1"
+            type="number" min="0.01" step="any"
             placeholder="e.g. 100"
             value={form.bidIncrement}
             onChange={set("bidIncrement")}

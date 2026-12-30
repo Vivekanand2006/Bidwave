@@ -19,7 +19,7 @@ export default function Signup() {
   const handle = useCallback(async () => {
     if (!name || !email || !password) { toast.error("Fill all required fields."); return; }
     if (password !== confirm) { toast.error("Passwords do not match."); return; }
-    if (password.length < 6)  { toast.error("Password must be at least 6 characters."); return; }
+    if (password.length < 8)  { toast.error("Password must be at least 8 characters."); return; }
     setLoading(true);
     try {
       const res = await signup({ name, email, password, phone, role });
@@ -99,7 +99,7 @@ export default function Signup() {
             type="password"
             autoComplete="new-password"
             className="w-full border border-gray-300 rounded-xl px-4 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-            placeholder="Min 6 characters"
+            placeholder="Min 8 characters"
             value={password}
             onChange={(e) => setPassword(e.target.value)}
           />

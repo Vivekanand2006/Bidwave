@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { getWatchlist, removeWatchlist } from "../api";
+import { Link } from "react-router-dom";
 import toast from "react-hot-toast";
 
 const fmt = (n) => "₹" + Number(n).toLocaleString("en-IN");
@@ -38,7 +39,7 @@ export default function Watchlist() {
         <div className="text-center py-16 bg-white rounded-2xl border border-gray-100">
           <p className="text-5xl mb-3">🤍</p>
           <p className="font-medium text-gray-600">Your watchlist is empty.</p>
-          <a href="/" className="text-blue-600 text-sm hover:underline mt-2 block">Browse auctions →</a>
+          <Link to="/" className="text-blue-600 text-sm hover:underline mt-2 block">Browse auctions →</Link>
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
@@ -54,10 +55,10 @@ export default function Watchlist() {
                 <p className="font-bold text-gray-800 truncate">{a.title}</p>
                 <p className="text-blue-700 font-bold text-lg mt-1">{fmt(a.current_price)}</p>
                 <div className="flex gap-2 mt-3">
-                  <a href={`/auctions/${a.id}`}
+                  <Link to={`/auctions/${a.id}`}
                     className="flex-1 text-center py-2 bg-blue-600 text-white text-xs font-semibold rounded-lg hover:bg-blue-700 transition-colors">
                     Bid Now
-                  </a>
+                  </Link>
                   <button onClick={() => remove(a.id)}
                     className="px-3 py-2 bg-red-50 text-red-500 text-xs rounded-lg hover:bg-red-100 transition-colors font-semibold">
                     ✕

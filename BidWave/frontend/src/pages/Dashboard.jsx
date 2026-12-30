@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
-import { getMyBids, getWonAuctions, getMyPayments, getMyAuctions } from "../api";
+import { getMyBids, getWonAuctions, getMyAuctions, getWatchlist } from "../api";
 import toast from "react-hot-toast";
 
 const fmt = (n) => "₹" + Number(n).toLocaleString("en-IN");
@@ -11,12 +11,14 @@ export default function Dashboard() {
   const [bids,       setBids]       = useState([]);
   const [won,        setWon]        = useState([]);
   const [myAuctions, setMyAuctions] = useState([]);
+  const [watchCount, setWatchCount] = useState(0);
   const [loading,    setLoading]    = useState(true);
 
   useEffect(() => {
     const calls = [
       getMyBids().then(r => setBids(r.data)).catch(() => {}),
       getWonAuctions().then(r => setWon(r.data)).catch(() => {}),
+      getWatchlist().then(r => setWatchCount(r.data.length)).catch(() => {}),
     ];
     if (user?.role === "seller" || user?.role === "admin") {
       calls.push(getMyAuctions().then(r => setMyAuctions(r.data)).catch(() => {}));
@@ -24,8 +26,9 @@ export default function Dashboard() {
     Promise.all(calls).finally(() => setLoading(false));
   }, [user]);
 
-  const activeBids  = bids.filter(b => b.status === "active").length;
-  const pendingPay  = won.filter(w => w.payment_status !== "paid").length;
+  // "active" means you are leading an auction that is still running
+  const activeBids  = bids.filter(b => b.status === "active" && b.auction_status === "active").length;
+  const pendingPay  = won.filter(w => w.payment_status !== "paid" && w.payment_status !== "refunded").length;
   const pendingAuctions = myAuctions.filter(a => a.status === "pending_approval").length;
 
   if (loading) return (
@@ -64,7 +67,7 @@ export default function Dashboard() {
           { label: "Pending Payment", value: pendingPay,         color: "bg-orange-500", icon: "💳", to: "/won" },
           user?.role !== "bidder"
             ? { label: "My Listings",   value: myAuctions.length, color: "bg-purple-600", icon: "📋", to: "/create-auction" }
-            : { label: "Watchlist",     value: 0,                 color: "bg-indigo-600", icon: "❤️", to: "/watchlist" },
+            : { label: "Watchlist",     value: watchCount,                 color: "bg-indigo-600", icon: "❤️", to: "/watchlist" },
         ].map(s => (
           <Link key={s.label} to={s.to}
             className={`${s.color} text-white rounded-2xl p-5 shadow hover:opacity-90 transition-opacity`}>

@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { getWonAuctions, createCheckout } from "../api";
+import { Link } from "react-router-dom";
 import toast from "react-hot-toast";
 
 const fmt = (n) => "₹" + Number(n).toLocaleString("en-IN");
@@ -40,7 +41,7 @@ export default function WonAuctions() {
         <div className="text-center py-16 bg-white rounded-2xl border border-gray-100">
           <p className="text-5xl mb-3">🏆</p>
           <p className="font-medium text-gray-600">No auctions won yet.</p>
-          <a href="/" className="text-blue-600 text-sm hover:underline mt-2 block">Browse auctions →</a>
+          <Link to="/" className="text-blue-600 text-sm hover:underline mt-2 block">Browse auctions →</Link>
         </div>
       ) : (
         <div className="space-y-4">

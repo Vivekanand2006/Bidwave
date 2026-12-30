@@ -1,5 +1,6 @@
 import { useState, useEffect } from "react";
 import { getMyBids } from "../api";
+import { Link } from "react-router-dom";
 import toast from "react-hot-toast";
 
 const fmt = (n) => "₹" + Number(n).toLocaleString("en-IN");
@@ -68,10 +69,10 @@ export default function MyBids() {
                     </span>
                   </td>
                   <td className="p-3 text-center">
-                    <a href={`/auctions/${b.auction_id}`}
+                    <Link to={`/auctions/${b.auction_id}`}
                       className="text-xs text-blue-600 hover:underline font-medium">
                       View →
-                    </a>
+                    </Link>
                   </td>
                 </tr>
               ))}

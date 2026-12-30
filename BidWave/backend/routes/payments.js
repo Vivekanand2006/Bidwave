@@ -1,122 +1,116 @@
 const express     = require("express");
 const router      = express.Router();
-const stripe      = require("stripe")(process.env.STRIPE_SECRET_KEY);
 const pool        = require("../db");
 const verifyToken = require("../middleware/auth");
+const requireRole = require("../middleware/roles");
 const auditLog    = require("../utils/auditLog");
+const parseId     = require("../utils/parseId");
+const safeError   = require("../utils/safeError");
+
+// STRIPE_API_HOST/PORT/PROTOCOL let the automated tests point at a local fake
+// Stripe server. Leave them empty in real use.
+// Stripe calls give up after 15 s (and retry safely, thanks to idempotency keys) instead of hanging for over a minute
+const stripeOptions = { timeout: 15000, maxNetworkRetries: 2 };
+if (process.env.STRIPE_API_HOST) {
+  stripeOptions.host     = process.env.STRIPE_API_HOST;
+  stripeOptions.port     = process.env.STRIPE_API_PORT || "443";
+  stripeOptions.protocol = process.env.STRIPE_API_PROTOCOL || "https";
+}
+const stripe = require("stripe")(process.env.STRIPE_SECRET_KEY, stripeOptions);
 
 // ══════════════════════════════════════════════════════════
 // POST /api/payments/checkout
 //
-// FIX: now wrapped in a transaction with SELECT ... FOR UPDATE
-// on the auction row. Previously this used a plain pool.query
-// with no lock — a double-click on "Pay Now" (or two browser
-// tabs) could create two separate Stripe sessions and two
-// "pending" payment rows before either one completed, since
-// nothing blocked the second request from reading the same
-// "not yet sold" auction state.
-//
-// The idempotency_key on the payments table still protects
-// against Stripe-side duplicate charges, but it does NOT stop
-// you from creating two Checkout Sessions in the first place.
-// The DB-level lock below closes that gap.
+// The slow Stripe calls happen OUTSIDE any database transaction, so the
+// auction row is never locked (and a connection never held) while waiting
+// on the network. Stripe idempotency keys make a double-click return the
+// same Checkout Session; a short locked transaction records the result.
 // ══════════════════════════════════════════════════════════
 router.post("/checkout", verifyToken, async (req, res) => {
-  const { auctionId } = req.body;
+  const auctionId = parseId(req.body.auctionId);
   if (!auctionId) return res.status(400).json({ error: "auctionId required." });
 
-  const client = await pool.connect();
   try {
-    await client.query("BEGIN");
-
-    // Lock the auction row so a concurrent duplicate request
-    // (double-click, two tabs) cannot also pass this check
-    // before the first one finishes.
-    const auctionResult = await client.query(
-      "SELECT * FROM auctions WHERE id = $1 FOR UPDATE",
-      [auctionId]
-    );
-    if (!auctionResult.rows.length) {
-      await client.query("ROLLBACK");
-      return res.status(404).json({ error: "Auction not found." });
-    }
-    const auction = auctionResult.rows[0];
-
+    const found = await pool.query("SELECT * FROM auctions WHERE id = $1", [auctionId]);
+    const auction = found.rows[0];
+    if (!auction) return res.status(404).json({ error: "Auction not found." });
     if (auction.winner_id !== req.user.id) {
-      await client.query("ROLLBACK");
       return res.status(403).json({ error: "Only the auction winner can make payment." });
     }
-    if (auction.status === "sold") {
-      await client.query("ROLLBACK");
-      return res.status(400).json({ error: "Payment already completed." });
-    }
+    if (auction.status === "sold") return res.status(400).json({ error: "Payment already completed." });
+    if (auction.status !== "closed") return res.status(400).json({ error: "This auction is not awaiting payment." });
 
-    const idempotencyKey = `auction_${auctionId}_winner_${req.user.id}`;
+    const baseKey = `auction_${auctionId}_winner_${req.user.id}`;
+    const existing = (await pool.query("SELECT * FROM payments WHERE idempotency_key = $1", [baseKey])).rows[0];
+    if (existing && existing.status === "paid") return res.status(400).json({ error: "Payment already completed." });
 
-    // If a pending payment row already exists, reuse it instead
-    // of creating a brand new Stripe session every time.
-    const existingPayment = await client.query(
-      "SELECT * FROM payments WHERE idempotency_key = $1",
-      [idempotencyKey]
-    );
+    // After an expired session Stripe would replay the old one for 24h, so a retry gets a new key
+    const sessionKey = existing && existing.status === "failed" && existing.stripe_session_id
+      ? `${baseKey}_retry_${existing.stripe_session_id}` : baseKey;
 
-    const userResult = await client.query(
-      "SELECT stripe_customer_id, email, name FROM users WHERE id = $1",
-      [req.user.id]
-    );
-    const user = userResult.rows[0];
+    // The price is what the winner actually bid, never a client-supplied number
+    const amount = existing ? Number(existing.amount) : Number(auction.current_price);
 
-    let stripeCustomerId = user.stripe_customer_id;
-    if (!stripeCustomerId) {
-      const customer = await stripe.customers.create({ email: user.email, name: user.name });
-      stripeCustomerId = customer.id;
-      await client.query("UPDATE users SET stripe_customer_id = $1 WHERE id = $2", [stripeCustomerId, req.user.id]);
+    const user = (await pool.query("SELECT stripe_customer_id, email, name FROM users WHERE id = $1", [req.user.id])).rows[0];
+    let customerId = user.stripe_customer_id;
+    if (!customerId) {
+      const customer = await stripe.customers.create(
+        { email: user.email, name: user.name }, { idempotencyKey: `customer_${req.user.id}` });
+      customerId = customer.id;
+      await pool.query("UPDATE users SET stripe_customer_id = $1 WHERE id = $2 AND stripe_customer_id IS NULL",
+        [customerId, req.user.id]);
     }
 
     const session = await stripe.checkout.sessions.create({
-      customer:   stripeCustomerId,
+      customer:   customerId,
       mode:       "payment",
       line_items: [{
         price_data: {
           currency:     "inr",
           product_data: { name: auction.title, description: `Winning bid for auction #${auction.id}` },
-          unit_amount:  Math.round(parseFloat(auction.current_price) * 100),
+          unit_amount:  Math.round(amount * 100),
         },
         quantity: 1,
       }],
       success_url: `${process.env.FRONTEND_URL}/payment/success?auctionId=${auctionId}`,
       cancel_url:  `${process.env.FRONTEND_URL}/payment/cancel?auctionId=${auctionId}`,
-      metadata: { auctionId: String(auctionId), winnerId: String(req.user.id), idempotencyKey },
-    }, { idempotencyKey });
+      metadata: { auctionId: String(auctionId), winnerId: String(req.user.id), idempotencyKey: baseKey },
+    }, { idempotencyKey: sessionKey });
 
-    if (!existingPayment.rows.length) {
+    // Short transaction: lock, re-check, record
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const locked = (await client.query("SELECT status, winner_id FROM auctions WHERE id = $1 FOR UPDATE", [auctionId])).rows[0];
+      if (!locked || locked.winner_id !== req.user.id || locked.status !== "closed") {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ error: "This auction is no longer awaiting payment." });
+      }
       await client.query(`
         INSERT INTO payments (auction_id, winner_id, amount, stripe_session_id, idempotency_key, status)
         VALUES ($1, $2, $3, $4, $5, 'pending')
-        ON CONFLICT (idempotency_key) DO UPDATE SET stripe_session_id = $4
-      `, [auctionId, req.user.id, auction.current_price, session.id, idempotencyKey]);
-    } else {
-      await client.query(
-        "UPDATE payments SET stripe_session_id = $1 WHERE idempotency_key = $2",
-        [session.id, idempotencyKey]
-      );
+        ON CONFLICT (idempotency_key)
+        DO UPDATE SET stripe_session_id = $4, status = 'pending'
+      `, [auctionId, req.user.id, amount, session.id, baseKey]);
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK").catch(() => {});
+      throw err;
+    } finally {
+      client.release();
     }
 
-    await client.query("COMMIT");
-    await auditLog(req.user.id, "PAYMENT_INITIATED", { auctionId, amount: auction.current_price }, req);
-
+    auditLog(req.user.id, "PAYMENT_INITIATED", { auctionId, amount }, req);
     res.json({ sessionUrl: session.url, sessionId: session.id });
 
   } catch (err) {
-    await client.query("ROLLBACK");
-    res.status(500).json({ error: err.message });
-  } finally {
-    client.release();
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
 // ══════════════════════════════════════════════════════════
-// POST /api/payments/webhook
+// POST /api/payments/webhook   (raw body — see server.js)
+// Safe to receive the same event many times.
 // ══════════════════════════════════════════════════════════
 router.post("/webhook", async (req, res) => {
   const sig = req.headers["stripe-signature"];
@@ -126,88 +120,95 @@ router.post("/webhook", async (req, res) => {
     event = stripe.webhooks.constructEvent(req.body, sig, process.env.STRIPE_WEBHOOK_SECRET);
   } catch (err) {
     console.error("Webhook signature failed:", err.message);
-    return res.status(400).json({ error: `Webhook error: ${err.message}` });
+    return res.status(400).json({ error: "Webhook signature verification failed." });
   }
 
-  if (event.type === "checkout.session.completed") {
-    const session = event.data.object;
-    const { auctionId, winnerId, idempotencyKey } = session.metadata;
+  let client;
+  try {
+    if (event.type === "checkout.session.completed") {
+      const session = event.data.object;
+      if (session.payment_status !== "paid") return res.json({ received: true });
 
-    const client = await pool.connect();
-    try {
+      client = await pool.connect();
       await client.query("BEGIN");
 
-      // Lock auction here too — webhook and a manual admin action
-      // should never be able to race on the same auction row.
-      await client.query("SELECT * FROM auctions WHERE id = $1 FOR UPDATE", [auctionId]);
+      const payment = (await client.query(
+        "SELECT * FROM payments WHERE idempotency_key = $1 FOR UPDATE",
+        [session.metadata?.idempotencyKey]
+      )).rows[0];
 
-      await client.query(`
-        UPDATE payments
-        SET status = 'paid', stripe_intent_id = $1, paid_at = NOW()
-        WHERE idempotency_key = $2
-      `, [session.payment_intent, idempotencyKey]);
-
-      await client.query("UPDATE auctions SET status = 'sold' WHERE id = $1", [auctionId]);
-
-      await client.query(`
-        INSERT INTO notifications (user_id, type, title, message, data)
-        VALUES ($1, 'payment_confirmed', $2, $3, $4)
-      `, [
-        winnerId, "Payment confirmed!",
-        `Your payment for auction #${auctionId} was successful.`,
-        JSON.stringify({ auction_id: auctionId }),
-      ]);
-
+      if (payment && payment.status !== "paid") {
+        await client.query("SELECT id FROM auctions WHERE id = $1 FOR UPDATE", [payment.auction_id]);
+        await client.query(`
+          UPDATE payments SET status = 'paid', stripe_intent_id = $1, paid_at = NOW() WHERE id = $2
+        `, [session.payment_intent, payment.id]);
+        await client.query("UPDATE auctions SET status = 'sold' WHERE id = $1 AND status = 'closed'", [payment.auction_id]);
+        await client.query(`
+          INSERT INTO notifications (user_id, type, title, message, data)
+          VALUES ($1, 'payment_confirmed', $2, $3, $4)
+        `, [
+          payment.winner_id, "Payment confirmed!",
+          `Your payment for auction #${payment.auction_id} was successful.`,
+          JSON.stringify({ auction_id: payment.auction_id }),
+        ]);
+        auditLog(payment.winner_id, "PAYMENT_CONFIRMED", { auctionId: payment.auction_id });
+      }
       await client.query("COMMIT");
-      await auditLog(winnerId, "PAYMENT_CONFIRMED", { auctionId, idempotencyKey });
-    } catch (err) {
-      await client.query("ROLLBACK");
-      console.error("Webhook processing error:", err.message);
-    } finally {
-      client.release();
     }
-  }
 
-  if (event.type === "checkout.session.expired") {
-    const session = event.data.object;
-    const { idempotencyKey } = session.metadata;
-    await pool.query("UPDATE payments SET status = 'failed' WHERE idempotency_key = $1", [idempotencyKey]);
-  }
+    if (event.type === "checkout.session.expired") {
+      const key = event.data.object.metadata?.idempotencyKey;
+      await pool.query("UPDATE payments SET status = 'failed' WHERE idempotency_key = $1 AND status = 'pending'", [key]);
+    }
 
-  res.json({ received: true });
+    res.json({ received: true });
+  } catch (err) {
+    if (client) await client.query("ROLLBACK").catch(() => {});
+    console.error("Webhook processing error:", err.message);
+    // A non-2xx answer makes Stripe retry later; answering 200 here would lose the payment
+    res.status(500).json({ error: "Webhook processing failed." });
+  } finally {
+    if (client) client.release();
+  }
 });
 
 // ══════════════════════════════════════════════════════════
-// POST /api/payments/refund
+// POST /api/payments/refund   (admin only)
 // ══════════════════════════════════════════════════════════
-router.post("/refund", verifyToken, async (req, res) => {
-  const { paymentId, reason } = req.body;
+router.post("/refund", verifyToken, requireRole("admin"), async (req, res) => {
+  const paymentId = parseId(req.body.paymentId);
+  const { reason } = req.body;
   if (!paymentId) return res.status(400).json({ error: "paymentId required." });
 
+  let client;
   try {
-    const paymentResult = await pool.query("SELECT * FROM payments WHERE id = $1", [paymentId]);
-    if (!paymentResult.rows.length) return res.status(404).json({ error: "Payment not found." });
-    const payment = paymentResult.rows[0];
+    client = await pool.connect();
+    await client.query("BEGIN");
 
-    if (payment.status !== "paid") return res.status(400).json({ error: "Only paid payments can be refunded." });
-    if (payment.refunded) return res.status(400).json({ error: "Already refunded." });
+    // Lock the payment so two admins cannot refund it twice at once
+    const payment = (await client.query("SELECT * FROM payments WHERE id = $1 FOR UPDATE", [paymentId])).rows[0];
+    if (!payment) { await client.query("ROLLBACK"); return res.status(404).json({ error: "Payment not found." }); }
+    if (payment.status !== "paid") { await client.query("ROLLBACK"); return res.status(400).json({ error: "Only paid payments can be refunded." }); }
+    if (payment.refunded) { await client.query("ROLLBACK"); return res.status(400).json({ error: "Already refunded." }); }
 
-    const refund = await stripe.refunds.create({
-      payment_intent: payment.stripe_intent_id,
-      reason: "requested_by_customer",
-    });
+    const refund = await stripe.refunds.create(
+      { payment_intent: payment.stripe_intent_id, reason: "requested_by_customer" },
+      { idempotencyKey: `refund_${payment.id}` }
+    );
 
-    await pool.query(`
-      UPDATE payments SET refunded = true, refund_id = $1, refund_reason = $2, status = 'refunded'
-      WHERE id = $3
+    await client.query(`
+      UPDATE payments SET refunded = true, refund_id = $1, refund_reason = $2, status = 'refunded' WHERE id = $3
     `, [refund.id, reason || "Admin refund", paymentId]);
+    await client.query("UPDATE auctions SET status = 'cancelled', winner_id = NULL WHERE id = $1", [payment.auction_id]);
+    await client.query("COMMIT");
 
-    await pool.query("UPDATE auctions SET status = 'cancelled', winner_id = NULL WHERE id = $1", [payment.auction_id]);
-
-    await auditLog(req.user.id, "REFUND_ISSUED", { paymentId, refundId: refund.id }, req);
+    auditLog(req.user.id, "REFUND_ISSUED", { paymentId, refundId: refund.id }, req);
     res.json({ message: "Refund issued successfully.", refundId: refund.id });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    if (client) await client.query("ROLLBACK").catch(() => {});
+    res.status(500).json({ error: safeError(err) });
+  } finally {
+    if (client) client.release();
   }
 });
 
@@ -224,7 +225,7 @@ router.get("/my", verifyToken, async (req, res) => {
     `, [req.user.id]);
     res.json(result.rows);
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    res.status(500).json({ error: safeError(err) });
   }
 });
 
